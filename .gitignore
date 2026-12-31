@@ -1,0 +1,9 @@
+build/
+dist/
+*.user
+*.apk
+*.ipa
+*.jks
+*.keystore
+*.p12
+*.mobileprovision

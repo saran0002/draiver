@@ -1,0 +1,138 @@
+name: iOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      require_signing:
+        description: "Fail if the Apple signing secrets are missing"
+        type: boolean
+        default: false
+  workflow_call: # used by ci.yml for tagged releases
+    outputs:
+      signed:
+        description: "true if a signed IPA was produced"
+        value: ${{ jobs.release.outputs.signed }}
+
+permissions:
+  contents: read
+
+env:
+  QT_VERSION: "6.9.3"
+
+jobs:
+  debug:
+    name: Debug build (unsigned, not distributed)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - uses: actions/cache@v4
+        id: qt-cache
+        with:
+          path: ~/Qt
+          key: qt-ios-${{ runner.os }}-${{ env.QT_VERSION }}
+      - if: steps.qt-cache.outputs.cache-hit != 'true'
+        run: scripts/install_qt.sh ios
+      - run: scripts/ci_metadata.sh
+      - name: Build Debug
+        run: |
+          set -o pipefail
+          QT_ROOT="$HOME/Qt/$QT_VERSION" scripts/build_ios.sh debug 2>&1 | tee ios-debug.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-debug-logs
+          path: |
+            ios-debug.log
+            build-info.txt
+          retention-days: 14
+
+  release:
+    name: Release IPA (signed)
+    if: github.event_name != 'pull_request'
+    needs: debug
+    runs-on: macos-latest
+    outputs:
+      signed: ${{ steps.secrets.outputs.ready }}
+    env:
+      HAS_CERT: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' }}
+      HAS_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD != '' }}
+      HAS_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' }}
+      HAS_TEAM: ${{ secrets.IOS_TEAM_ID != '' }}
+      HAS_BUNDLE: ${{ secrets.IOS_BUNDLE_ID != '' }}
+    steps:
+      - name: Check signing secrets
+        id: secrets
+        env:
+          REQUIRE: ${{ inputs.require_signing }}
+        run: |
+          missing=()
+          [ "$HAS_CERT" = true ] || missing+=(IOS_CERTIFICATE_BASE64)
+          [ "$HAS_PASSWORD" = true ] || missing+=(IOS_CERTIFICATE_PASSWORD)
+          [ "$HAS_PROFILE" = true ] || missing+=(IOS_PROVISIONING_PROFILE_BASE64)
+          [ "$HAS_TEAM" = true ] || missing+=(IOS_TEAM_ID)
+          [ "$HAS_BUNDLE" = true ] || missing+=(IOS_BUNDLE_ID)
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          msg="Signed IPA NOT built. Missing secrets: ${missing[*]}"
+          echo "::warning title=iOS signing::$msg"
+          echo "### $msg" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REQUIRE" = true ]; then exit 1; fi
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          fetch-depth: 0
+      - uses: maxim-lobanov/setup-xcode@v1
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          xcode-version: latest-stable
+      - uses: actions/cache@v4
+        id: qt-cache
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          path: ~/Qt
+          key: qt-ios-${{ runner.os }}-${{ env.QT_VERSION }}
+      - if: steps.secrets.outputs.ready == 'true' && steps.qt-cache.outputs.cache-hit != 'true'
+        run: scripts/install_qt.sh ios
+      - if: steps.secrets.outputs.ready == 'true'
+        run: scripts/ci_metadata.sh
+      - name: Build, sign and export IPA
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          DRAIVER_YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: |
+          set -o pipefail
+          QT_ROOT="$HOME/Qt/$QT_VERSION" scripts/build_ios.sh release 2>&1 | tee ios-release.log
+      - name: Check that the IPA exists
+        if: steps.secrets.outputs.ready == 'true'
+        run: test -s dist/Draiver-iOS.ipa
+      - uses: actions/upload-artifact@v4
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          name: Draiver-iOS
+          path: dist/Draiver-iOS.ipa
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.secrets.outputs.ready == 'true'
+        with:
+          name: ios-release-logs
+          path: |
+            ios-release.log
+            build-info.txt
+          retention-days: 14
